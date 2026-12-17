@@ -20,6 +20,7 @@ jobs:
             arch: x64
             url: https://cue.vyzma.ai/download/mac-intel
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - name: Machine
         run: |
@@ -52,20 +53,22 @@ jobs:
           echo "--- Gatekeeper (expected: rejected, app is not notarized)" | tee -a out/signature.txt
           spctl --assess --type execute -vv /Applications/Vyzcue.app 2>&1 | tee -a out/signature.txt || true
       - name: First open with quarantine (what a new user sees)
+        timeout-minutes: 3
+        continue-on-error: true
         run: |
-          open /Applications/Vyzcue.app || echo "open returned $?"
+          echo "opening"; perl -e 'alarm 20; exec @ARGV' open /Applications/Vyzcue.app || echo "open returned $?"
           sleep 15
-          screencapture -x out/1-first-open-quarantined.png || true
+          echo "screenshot 1"; perl -e 'alarm 20; exec @ARGV' screencapture -x out/1-first-open-quarantined.png || echo "screenshot timed out"
           (pgrep -fl "Vyzcue.app/Contents/MacOS/Vyzcue" || echo "not running (blocked by Gatekeeper)") | tee out/first-open.txt
           pkill -f "Vyzcue.app/Contents/MacOS" || true
-          osascript -e 'tell application "System Events" to keystroke return' 2>/dev/null || true
           sleep 3
       - name: Open after allowing it (Open Anyway / quarantine cleared)
+        timeout-minutes: 4
         run: |
           xattr -dr com.apple.quarantine /Applications/Vyzcue.app
-          open /Applications/Vyzcue.app
+          echo "opening"; perl -e 'alarm 20; exec @ARGV' open /Applications/Vyzcue.app || echo "open returned $?"
           sleep 30
-          screencapture -x out/2-after-allow.png || true
+          echo "screenshot 2"; perl -e 'alarm 20; exec @ARGV' screencapture -x out/2-after-allow.png || echo "screenshot timed out"
           if pgrep -fl "Vyzcue.app/Contents/MacOS/Vyzcue" | tee out/after-allow.txt; then
             echo "RUNNING" | tee -a out/after-allow.txt
           else
@@ -77,7 +80,7 @@ jobs:
       - name: Quit and remove
         if: always()
         run: |
-          osascript -e 'quit app "Vyzcue"' 2>/dev/null || pkill -f "Vyzcue.app/Contents/MacOS" || true
+          pkill -f "Vyzcue.app/Contents/MacOS" || true
           sleep 3
           rm -rf /Applications/Vyzcue.app && echo "removed" | tee out/uninstall.txt
       - uses: actions/upload-artifact@v4
