@@ -1,0 +1,88 @@
+# Clean-Mac install test for the public Vyzcue DMG (T1535).
+# Downloads through the real site link, installs like a user, and checks it opens.
+name: mac-install-smoke
+on:
+  push:
+    branches: [ci/install-smoke]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            url: https://cue.vyzma.ai/download/mac
+          - runner: macos-15-intel
+            arch: x64
+            url: https://cue.vyzma.ai/download/mac-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Machine
+        run: |
+          sw_vers; uname -m
+          mkdir -p out
+      - name: Download from the site link
+        run: |
+          curl -fL -o Vyzcue.dmg -w 'final URL: %{url_effective}\nHTTP %{http_code}, %{size_download} bytes\n' "${{ matrix.url }}" | tee out/download.txt
+          shasum -a 256 Vyzcue.dmg | tee -a out/download.txt
+          # Mark it as a browser download, the way Safari/Chrome would
+          xattr -w com.apple.quarantine "0081;$(printf %x $(date +%s));Safari;" Vyzcue.dmg
+          xattr -l Vyzcue.dmg | tee -a out/download.txt
+      - name: Mount and drag to Applications
+        run: |
+          hdiutil verify Vyzcue.dmg | tail -2 | tee out/install.txt
+          MNT=$(hdiutil attach -nobrowse Vyzcue.dmg | tail -1 | awk -F'\t' '{print $NF}')
+          echo "mounted at $MNT" | tee -a out/install.txt
+          ls -la "$MNT" | tee -a out/install.txt
+          ditto "$MNT/Vyzcue.app" /Applications/Vyzcue.app
+          hdiutil detach "$MNT" -quiet
+          # Finder copies carry the quarantine flag onto the app; ditto does not, so set it
+          xattr -w com.apple.quarantine "0081;$(printf %x $(date +%s));Safari;" /Applications/Vyzcue.app
+          /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /Applications/Vyzcue.app/Contents/Info.plist | sed 's/^/version /' | tee -a out/install.txt
+          lipo -archs /Applications/Vyzcue.app/Contents/MacOS/Vyzcue | sed 's/^/archs /' | tee -a out/install.txt
+          du -sh /Applications/Vyzcue.app | tee -a out/install.txt
+      - name: Signature and Gatekeeper
+        run: |
+          codesign --verify --deep --strict --verbose=2 /Applications/Vyzcue.app 2>&1 | tee out/signature.txt || true
+          codesign -dv /Applications/Vyzcue.app 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|flags' | tee -a out/signature.txt || true
+          echo "--- Gatekeeper (expected: rejected, app is not notarized)" | tee -a out/signature.txt
+          spctl --assess --type execute -vv /Applications/Vyzcue.app 2>&1 | tee -a out/signature.txt || true
+      - name: First open with quarantine (what a new user sees)
+        run: |
+          open /Applications/Vyzcue.app || echo "open returned $?"
+          sleep 15
+          screencapture -x out/1-first-open-quarantined.png || true
+          (pgrep -fl "Vyzcue.app/Contents/MacOS/Vyzcue" || echo "not running (blocked by Gatekeeper)") | tee out/first-open.txt
+          pkill -f "Vyzcue.app/Contents/MacOS" || true
+          osascript -e 'tell application "System Events" to keystroke return' 2>/dev/null || true
+          sleep 3
+      - name: Open after allowing it (Open Anyway / quarantine cleared)
+        run: |
+          xattr -dr com.apple.quarantine /Applications/Vyzcue.app
+          open /Applications/Vyzcue.app
+          sleep 30
+          screencapture -x out/2-after-allow.png || true
+          if pgrep -fl "Vyzcue.app/Contents/MacOS/Vyzcue" | tee out/after-allow.txt; then
+            echo "RUNNING" | tee -a out/after-allow.txt
+          else
+            echo "NOT RUNNING" | tee -a out/after-allow.txt
+          fi
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E 'vyzcue|electron' | tee out/crashes.txt || echo "no crash reports" | tee out/crashes.txt
+          ls ~/Library/Application\ Support/ | grep -i -E 'meeting|vyzcue' | sed 's/^/data folder: /' | tee -a out/after-allow.txt || true
+          grep -q RUNNING out/after-allow.txt && ! grep -q 'NOT RUNNING' out/after-allow.txt
+      - name: Quit and remove
+        if: always()
+        run: |
+          osascript -e 'quit app "Vyzcue"' 2>/dev/null || pkill -f "Vyzcue.app/Contents/MacOS" || true
+          sleep 3
+          rm -rf /Applications/Vyzcue.app && echo "removed" | tee out/uninstall.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
